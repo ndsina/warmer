@@ -6,27 +6,54 @@ Origin idea: https://gist.github.com/hn-support/bc7cc401e3603a848a4dec4b18f3a78d
 
 Examples:
   ./warmer.py --threads 4 --file /data/web/public/sitemap.xml -v
-  ./warmer.py --threads 4 --url https://site.com/sitemap.xml -v
-  ./warmer.py -u https://old.example/sitemap.xml -d https://old.example -n https://new.example -t 8
+  ./warmer.py -u https://site.com/sitemap.xml -t 8 -v
+  ./warmer.py -u https://prod.example/sitemap.xml -d https://prod.example -n https://stage.example \\
+      --user stage --password secret --exclude-regex '/admin|/cart' --rate 5 --json-report report.json -v
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-DEFAULT_UA = "SitemapCacheWarmer/1.1"
+DEFAULT_UA = "SitemapCacheWarmer/1.2"
 LOC_TAG = "loc"
 SITEMAP_TAG = "sitemap"
+
+
+class RateLimiter:
+    """Simple global rate limiter: max `rate` starts per second across threads."""
+
+    def __init__(self, rate: float) -> None:
+        self._rate = rate
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self._min_interval = (1.0 / rate) if rate > 0 else 0.0
+
+    def wait(self) -> None:
+        if self._rate <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next:
+                delay = self._next - now
+                self._next += self._min_interval
+            else:
+                delay = 0.0
+                self._next = now + self._min_interval
+        if delay > 0:
+            time.sleep(delay)
 
 
 def parse_options() -> argparse.Namespace:
@@ -82,6 +109,41 @@ def parse_options() -> argparse.Namespace:
         help="Crawl at most N URLs (0 = all)",
     )
     parser.add_argument(
+        "--exclude-regex",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Skip URLs matching regex (repeatable)",
+    )
+    parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="Name:Value",
+        help="Extra request header (repeatable), e.g. --header 'X-Debug: 1'",
+    )
+    parser.add_argument(
+        "--user",
+        help="HTTP Basic auth username",
+    )
+    parser.add_argument(
+        "--password",
+        default="",
+        help="HTTP Basic auth password",
+    )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=0.0,
+        metavar="RPS",
+        help="Max requests per second across all threads (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--json-report",
+        metavar="FILE",
+        help="Write machine-readable JSON report to FILE",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -95,7 +157,37 @@ def parse_options() -> argparse.Namespace:
         parser.error("Use both --oldDomain and --newDomain together, or neither")
     if args.threads < 1:
         parser.error("--threads must be >= 1")
+    if args.rate < 0:
+        parser.error("--rate must be >= 0")
+    if args.password and not args.user:
+        parser.error("--password requires --user")
+
+    args.extra_headers = _parse_headers(args.header, parser)
+    args.exclude_patterns = _compile_patterns(args.exclude_regex, parser)
     return args
+
+
+def _parse_headers(items: List[str], parser: argparse.ArgumentParser) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    for raw in items:
+        if ":" not in raw:
+            parser.error("Invalid --header %r (expected Name:Value)" % raw)
+        name, value = raw.split(":", 1)
+        name = name.strip()
+        if not name:
+            parser.error("Invalid --header %r (empty name)" % raw)
+        headers[name] = value.strip()
+    return headers
+
+
+def _compile_patterns(patterns: List[str], parser: argparse.ArgumentParser) -> List[re.Pattern]:
+    compiled: List[re.Pattern] = []
+    for p in patterns:
+        try:
+            compiled.append(re.compile(p))
+        except re.error as exc:
+            parser.error("Invalid --exclude-regex %r: %s" % (p, exc))
+    return compiled
 
 
 def _local_name(tag: str) -> str:
@@ -105,23 +197,17 @@ def _local_name(tag: str) -> str:
 
 
 def _fetch_bytes(url: str, timeout: float, insecure: bool) -> bytes:
-    # Lightweight fetch for sitemap XML (no session needed)
     session = requests.Session()
-    session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; SitemapCacheWarmer/1.1)"})
+    session.headers.update(
+        {"User-Agent": "Mozilla/5.0 (compatible; SitemapCacheWarmer/1.2)"}
+    )
     r = session.get(url, timeout=timeout, verify=not insecure)
     r.raise_for_status()
     return r.content
 
 
-def _parse_locs(xml_bytes: bytes) -> tuple[List[str], bool]:
-    """Return (loc_urls, is_sitemap_index)."""
-    try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
-        # Fallback: naive regex-free strip via utf-8 best effort text search is worse;
-        # re-raise to caller with context
-        raise
-
+def _parse_locs(xml_bytes: bytes) -> Tuple[List[str], bool]:
+    root = ET.fromstring(xml_bytes)
     locs: List[str] = []
     has_sitemap_child = False
     for el in root.iter():
@@ -146,13 +232,9 @@ def collect_urls(
     insecure: bool,
     max_depth: int = 3,
 ) -> List[str]:
-    """
-    Collect page URLs from a sitemap or sitemap index.
-    Nested indexes are followed up to max_depth.
-    """
     seen_sitemaps: Set[str] = set()
     page_urls: List[str] = []
-    queue: List[tuple[str, int, bool]] = []  # (ref, depth, is_file)
+    queue: List[Tuple[str, int, bool]] = []
 
     if file:
         queue.append((file, 0, True))
@@ -181,7 +263,6 @@ def collect_urls(
         else:
             page_urls.extend(locs)
 
-    # de-dupe preserving order
     out: List[str] = []
     seen: Set[str] = set()
     for u in page_urls:
@@ -191,21 +272,41 @@ def collect_urls(
     return out
 
 
-def build_session(timeout: float, insecure: bool) -> requests.Session:
+def filter_urls(urls: List[str], patterns: List[re.Pattern]) -> Tuple[List[str], int]:
+    if not patterns:
+        return urls, 0
+    kept: List[str] = []
+    skipped = 0
+    for u in urls:
+        if any(p.search(u) for p in patterns):
+            skipped += 1
+            continue
+        kept.append(u)
+    return kept, skipped
+
+
+def build_session(
+    timeout: float,
+    insecure: bool,
+    headers: Dict[str, str],
+    user: Optional[str],
+    password: str,
+) -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": DEFAULT_UA})
+    session.headers.update(headers)
+    if user is not None:
+        session.auth = (user, password)
     retries = Retry(
         total=2,
         backoff_factor=0.3,
         status_forcelist=(502, 503, 504),
         allowed_methods=frozenset(["GET", "HEAD"]),
     )
-    adapter = HTTPAdapter(max_retries=retries, pool_connections=20, pool_maxsize=20)
+    adapter = HTTPAdapter(max_retries=retries, pool_connections=32, pool_maxsize=32)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     session.verify = not insecure
-    # store default timeout on session via wrapper pattern in crawl
-    session.request_timeout = timeout  # type: ignore[attr-defined]
     return session
 
 
@@ -213,22 +314,27 @@ def crawl_url(
     session: requests.Session,
     url: str,
     timeout: float,
+    limiter: RateLimiter,
     lock: threading.Lock,
     f_404,
     f_ok,
     progress: dict,
     verbose: bool,
 ) -> dict:
+    limiter.wait()
+    t0 = time.monotonic()
     status = 0
     err = None
+    ok = False
     try:
         resp = session.get(url, timeout=timeout, allow_redirects=True)
         status = resp.status_code
         ok = resp.ok
     except requests.RequestException as exc:
-        ok = False
         err = str(exc)
         status = 0
+        ok = False
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     with lock:
         if status == 404:
@@ -249,7 +355,13 @@ def crawl_url(
             sys.stderr.write("%s/%s (%s%%)\r" % (done, total, pct))
             sys.stderr.flush()
 
-    return {"url": url, "status": status, "ok": ok, "error": err}
+    return {
+        "url": url,
+        "status": status,
+        "ok": ok,
+        "error": err,
+        "time_ms": elapsed_ms,
+    }
 
 
 def main() -> int:
@@ -266,25 +378,40 @@ def main() -> int:
     if args.oldDomain and args.newDomain:
         urls = [u.replace(args.oldDomain, args.newDomain) for u in urls]
 
+    urls, skipped = filter_urls(urls, args.exclude_patterns)
+
     if args.limit and args.limit > 0:
         urls = urls[: args.limit]
 
     if not urls:
-        print("No URLs found in sitemap.", file=sys.stderr)
+        print("No URLs left to crawl after filters.", file=sys.stderr)
         return 1
 
     if args.verbose:
         print(
-            "Crawling %s urls with %s threads\n[Please Wait!]"
-            % (len(urls), args.threads),
+            "Crawling %s urls with %s threads (skipped by exclude: %s, rate: %s rps)\n[Please Wait!]"
+            % (
+                len(urls),
+                args.threads,
+                skipped,
+                args.rate if args.rate > 0 else "unlimited",
+            ),
             file=sys.stderr,
         )
         print("=" * 50, file=sys.stderr)
 
     lock = threading.Lock()
     progress = {"done": 0, "total": len(urls)}
-    session = build_session(args.timeout, args.insecure)
+    limiter = RateLimiter(args.rate)
+    session = build_session(
+        args.timeout,
+        args.insecure,
+        args.extra_headers,
+        args.user,
+        args.password,
+    )
 
+    results: List[dict] = []
     stats = {"ok": 0, "err": 0, "404": 0, "other": 0}
 
     with open(args.output, "w", encoding="utf-8") as f_404, open(
@@ -296,6 +423,7 @@ def main() -> int:
                 session,
                 url,
                 args.timeout,
+                limiter,
                 lock,
                 f_404,
                 f_ok,
@@ -309,9 +437,19 @@ def main() -> int:
                 item = fut.result()
             except Exception as exc:
                 stats["err"] += 1
+                results.append(
+                    {
+                        "url": None,
+                        "status": 0,
+                        "ok": False,
+                        "error": str(exc),
+                        "time_ms": 0,
+                    }
+                )
                 if args.verbose:
                     print("\nWorker error: %s" % exc, file=sys.stderr)
                 continue
+            results.append(item)
             if item["status"] == 404:
                 stats["404"] += 1
                 stats["err"] += 1
@@ -324,13 +462,37 @@ def main() -> int:
     if args.verbose:
         sys.stderr.write("\n")
 
-    elapsed = format(time.time() - t0, ".4f")
+    elapsed = time.time() - t0
+    elapsed_s = format(elapsed, ".4f")
     print(
-        "Done in %ss — ok=%s 404=%s other_fail=%s total=%s"
-        % (elapsed, stats["ok"], stats["404"], stats["other"], len(urls))
+        "Done in %ss — ok=%s 404=%s other_fail=%s skipped=%s total=%s"
+        % (elapsed_s, stats["ok"], stats["404"], stats["other"], skipped, len(urls))
     )
     print("404 list: %s" % args.output)
     print("Other statuses: %s" % args.output_ok)
+
+    if args.json_report:
+        report = {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "elapsed_sec": round(elapsed, 4),
+            "threads": args.threads,
+            "rate_rps": args.rate,
+            "skipped_exclude": skipped,
+            "stats": {
+                "ok": stats["ok"],
+                "404": stats["404"],
+                "other_fail": stats["other"],
+                "total": len(urls),
+            },
+            "results": sorted(
+                results,
+                key=lambda r: (r.get("url") is None, r.get("url") or ""),
+            ),
+        }
+        with open(args.json_report, "w", encoding="utf-8") as jf:
+            json.dump(report, jf, ensure_ascii=False, indent=2)
+        print("JSON report: %s" % args.json_report)
+
     return 1 if stats["err"] else 0
 
 

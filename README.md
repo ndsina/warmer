@@ -22,12 +22,15 @@ chmod +x warmer.py
 # remote sitemap
 ./warmer.py -u https://example.com/sitemap.xml -t 10 -v
 
-# replace domain in URLs (e.g. prod sitemap → staging host)
+# staging: domain replace + basic auth + exclude + rate limit + JSON
 ./warmer.py -u https://prod.example/sitemap.xml \
-  -d https://prod.example -n https://stage.example -t 6 -v
-
-# limit / timeout / skip TLS verify
-./warmer.py -u https://example.com/sitemap.xml --limit 100 --timeout 20 --insecure -v
+  -d https://prod.example -n https://stage.example \
+  --user stage --password 'secret' \
+  --exclude-regex '/admin' --exclude-regex '\.pdf$' \
+  --header 'X-Warmup: 1' \
+  --rate 5 \
+  --json-report report.json \
+  -t 6 -v
 ```
 
 ### Options
@@ -44,12 +47,18 @@ chmod +x warmer.py
 | `--timeout` | Request timeout seconds (default 30) |
 | `--insecure` | Disable SSL verification |
 | `--limit N` | Only first N URLs |
+| `--exclude-regex PATTERN` | Skip URLs matching regex (repeatable) |
+| `--header 'Name: Value'` | Extra request header (repeatable) |
+| `--user` / `--password` | HTTP Basic authentication |
+| `--rate RPS` | Global max requests/sec (0 = unlimited) |
+| `--json-report FILE` | Write JSON report with per-URL status/time |
 | `-v` | Progress on stderr |
 
 ## Output
 
 - `404.txt` — URLs that returned HTTP 404
 - `status-ok.txt` — other status codes and network errors (`ERR: ...`)
+- optional JSON report — `stats` + `results[]` with `url`, `status`, `ok`, `error`, `time_ms`
 - Exit code `0` if no failures, `1` if any 4xx/5xx/network error
 
 ## Notes
@@ -58,3 +67,4 @@ chmod +x warmer.py
 - XML namespaces are handled via local tag names (`loc`, `sitemap`).
 - Concurrent writes to result files are serialized with a lock.
 - Response bodies are not kept in memory.
+- `--rate` is a global limiter across all threads (token-interval style).
